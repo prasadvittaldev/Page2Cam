@@ -81,6 +81,30 @@ impl FullBg {
     }
 }
 
+/// The settings saved for these choices: their names and the values that go
+/// with them (pictures are saved by the upload). `BgState::from_config`
+/// reads exactly these back (`saved_choices_load_back` checks every kind).
+pub fn choice_values(full: &FullBg, in_box: &BoxBg) -> Vec<(&'static str, toml_edit::Value)> {
+    let mut v = vec![
+        ("background", full.as_str().into()),
+        ("box_background", in_box.as_str().into()),
+    ];
+    match full {
+        FullBg::Colour(col) => v.push(("background_colour", col.as_str().into())),
+        FullBg::YouTube(id) => v.push(("background_youtube", id.as_str().into())),
+        FullBg::Screen(id) => v.push(("background_screen", id.as_str().into())),
+        FullBg::Window(m) => {
+            v.push(("background_window_exe", m.exe.as_str().into()));
+            v.push(("background_window_title", m.title.as_str().into()));
+        }
+        FullBg::Page | FullBg::Image | FullBg::BlurredRoom => {}
+    }
+    if let BoxBg::Colour(col) = in_box {
+        v.push(("box_background_colour", col.as_str().into()));
+    }
+    v
+}
+
 /// What fills the Box style's rectangle behind the person (setting `box_background`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum BoxBg {
@@ -1152,5 +1176,104 @@ mod window_tests {
         assert!(warn.is_empty(), "{warn:?}");
         assert_eq!(st.full, FullBg::Window(m.clone()));
         assert_eq!(st.window, m);
+    }
+}
+
+#[cfg(test)]
+mod saved_choice_tests {
+    use super::*;
+
+    /// Every full-frame kind. A new `FullBg` variant fails to compile here
+    /// until it is added to the list below (and so to the round trip).
+    fn all_full() -> Vec<FullBg> {
+        let list = vec![
+            FullBg::Page,
+            FullBg::Image,
+            FullBg::Colour("#112233".into()),
+            FullBg::YouTube("dQw4w9WgXcQ".into()),
+            FullBg::Screen("DISPLAY1".into()),
+            FullBg::Screen(String::new()),
+            FullBg::Window(p2c_screen::WindowMatch {
+                exe: "chrome.exe".into(),
+                title: "A - Twitch".into(),
+            }),
+            FullBg::BlurredRoom,
+        ];
+        for f in &list {
+            match f {
+                FullBg::Page
+                | FullBg::Image
+                | FullBg::Colour(_)
+                | FullBg::YouTube(_)
+                | FullBg::Screen(_)
+                | FullBg::Window(_)
+                | FullBg::BlurredRoom => {}
+            }
+        }
+        list
+    }
+
+    /// Every in-box kind (same rule as [`all_full`]).
+    fn all_box() -> Vec<BoxBg> {
+        let list = vec![
+            BoxBg::Room,
+            BoxBg::Blur,
+            BoxBg::Image,
+            BoxBg::Colour("#445566".into()),
+        ];
+        for b in &list {
+            match b {
+                BoxBg::Room | BoxBg::Blur | BoxBg::Image | BoxBg::Colour(_) => {}
+            }
+        }
+        list
+    }
+
+    /// The incident of 0.8.0: the app saved `background = "screen"` and the
+    /// next start refused it. Every choice the app can save must load back
+    /// as itself, through the same file, loader and checks as a real start.
+    #[test]
+    fn saved_choices_load_back() {
+        for full in all_full() {
+            for in_box in all_box() {
+                let dir = tempfile::tempdir().unwrap();
+                let p = dir.path().join("config.toml");
+                // Pictures are saved by the upload; give both rows one.
+                for name in ["full.png", "box.png"] {
+                    image::RgbImage::new(8, 8)
+                        .save(dir.path().join(name))
+                        .unwrap();
+                }
+                let pic = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+                crate::config::save_values(
+                    &p,
+                    &[
+                        ("background_image", pic("full.png").into()),
+                        ("box_background_image", pic("box.png").into()),
+                    ],
+                )
+                .unwrap();
+                crate::config::save_values(&p, &choice_values(&full, &in_box)).unwrap();
+
+                let mut cfg = crate::config::load_file(&p).unwrap();
+                let w = cfg.sanitize();
+                assert!(w.is_empty(), "{full:?} {in_box:?}: {w:?}");
+                let (st, w) = BgState::from_config(&cfg, String::new());
+                assert!(w.is_empty(), "{full:?} {in_box:?}: {w:?}");
+                assert_eq!((&st.full, &st.in_box), (&full, &in_box));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_background_names_fall_back() {
+        // A newer version's background, read by this one: Page / Room, a
+        // warning each, never a failed start.
+        let mut cfg: crate::config::Config =
+            toml::from_str("background = \"aquarium\"\nbox_background = \"fog\"\n").unwrap();
+        assert!(cfg.sanitize().is_empty());
+        let (st, w) = BgState::from_config(&cfg, String::new());
+        assert_eq!((st.full, st.in_box), (FullBg::Page, BoxBg::Room));
+        assert_eq!(w.len(), 2, "{w:?}");
     }
 }

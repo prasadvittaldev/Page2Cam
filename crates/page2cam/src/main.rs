@@ -204,7 +204,12 @@ fn main() {
                     show_error(&format!("Page2Cam stopped: {e:#}"));
                 }
             }
-            std::process::exit(engine::EXIT_CRASH);
+            let code = if e.downcast_ref::<config::SettingsError>().is_some() {
+                engine::EXIT_SETTINGS
+            } else {
+                engine::EXIT_CRASH
+            };
+            std::process::exit(code);
         }
     }
 }
@@ -381,8 +386,11 @@ fn run() -> anyhow::Result<i32> {
             Err(e) => tracing::warn!("no automatic restart after a crash: {e:#}"),
         }
     }
-    let cfg = cli.apply(Config::load(cli.config.as_deref())?);
-    cfg.validate()?;
+    let mut cfg = cli.apply(Config::load(cli.config.as_deref())?);
+    // Never fatal: bad values are replaced and logged (the file is untouched).
+    for w in cfg.sanitize() {
+        tracing::warn!("setting: {w}");
+    }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         "Page2Cam starting {}x{}@{}",

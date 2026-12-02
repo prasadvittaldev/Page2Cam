@@ -17,6 +17,9 @@ pub const EXIT_CRASH: i32 = 1;
 pub const EXIT_RESTART: i32 = 75;
 /// `--admin-port` could not be bound: the tray retries with another port.
 pub const EXIT_PORT: i32 = 76;
+/// The settings file can't be read or isn't valid TOML (`config::SettingsError`):
+/// the tray says so instead of "crashed", and doesn't retry.
+pub const EXIT_SETTINGS: i32 = 77;
 /// Started wrongly (no usable admin token): retrying the same way won't help.
 pub const EXIT_CONFIG: i32 = 78;
 
@@ -270,6 +273,8 @@ mod tests {
             assert!(e.contains("P2C_ADMIN_TOKEN"), "{bad:?}: {e}");
         }
         assert_eq!(EXIT_CONFIG, 78);
+        // Must match p2c-tray's state.rs.
+        assert_eq!(EXIT_SETTINGS, 77);
     }
 
     #[test]

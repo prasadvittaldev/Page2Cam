@@ -75,7 +75,7 @@ foreach ($k in $settings.Keys) {
 Get-Content $file
 ```
 
-Only these keys are valid for this step: `width`, `height` (even numbers), `fps` (1–60), `cutout_engine` (`"quality"` or `"fast"`), `refined_edges` (`true`/`false`), `gpu` (`"auto"`), `video_kbps` (stream bitrate, default 6000; 3500 for 720p or a slow upload). An unknown key or a bad value stops Page2Cam from starting.
+Only these keys are valid for this step: `width`, `height` (even numbers), `fps` (1–60), `cutout_engine` (`"quality"` or `"fast"`), `refined_edges` (`true`/`false`), `gpu` (`"auto"`), `video_kbps` (stream bitrate, default 6000; 3500 for 720p or a slow upload). Page2Cam 0.8.1 and newer ignore an unknown key and replace a bad value with the nearest allowed one (each noted in `page2cam.log`); only a file that isn't valid TOML stops it from starting, and the tray then says "can't read its settings file". Older versions refuse to start on any unknown key or bad value, so check the file with `Get-Content` after writing it.
 
 ## Step 4. Install
 

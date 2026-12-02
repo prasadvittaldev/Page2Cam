@@ -51,6 +51,7 @@ pub const STANDBY_GRACE: Duration = Duration::from_millis(100);
 /// Engine exit codes (see `crates/page2cam/src/engine.rs`).
 pub const EXIT_RESTART: i32 = 75;
 pub const EXIT_PORT: i32 = 76;
+pub const EXIT_SETTINGS: i32 = 77;
 pub const EXIT_CONFIG: i32 = 78;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,6 +311,11 @@ impl Supervisor {
                 self.restart(now, true, take_back().to_vec())
             }
             EXIT_PORT if was_starting => self.fail("admin port unavailable".into(), Vec::new()),
+            // The same file is read again on a restart: retrying won't help.
+            EXIT_SETTINGS => self.fail(
+                "Page2Cam can't read its settings file (config.toml): see page2cam.log".into(),
+                Vec::new(),
+            ),
             EXIT_CONFIG if was_starting => self.fail(
                 "engine misconfigured (admin token missing or invalid) - please report this".into(),
                 Vec::new(),
@@ -649,6 +655,23 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(!a.iter().any(|x| matches!(x, Action::SpawnEngine { .. })));
+    }
+
+    #[test]
+    fn exit_77_is_a_settings_error_without_restart() {
+        let now = t0();
+        let mut sup = Supervisor::new();
+        started(&mut sup, now);
+        let a = exited(&mut sup, EXIT_SETTINGS, now + s(1));
+        match sup.state() {
+            TrayState::Error(m) => {
+                assert!(m.contains("settings file"), "{m}");
+                assert!(!m.contains("crash"), "{m}");
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(!a.iter().any(|x| matches!(x, Action::SpawnEngine { .. })));
+        assert_eq!(EXIT_SETTINGS, 77);
     }
 
     #[test]

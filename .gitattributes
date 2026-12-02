@@ -1,0 +1,4 @@
+# Texts built into page2cam.exe (include_str!): always LF, also in a Windows
+# checkout, so the program is the same whichever machine built it.
+crates/p2c-guide/content/** text eol=lf
+crates/p2c-overlay/templates/** text eol=lf

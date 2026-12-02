@@ -5,8 +5,14 @@ use p2c_compositor::{Corner, PipLayout};
 use serde::Deserialize;
 
 /// App settings, loaded from TOML and overridden by CLI flags.
+///
+/// Nothing in here may stop Page2Cam from starting once the file parses:
+/// [`Config::sanitize`] replaces bad values (with a warning), unknown keys
+/// land in `unknown`, and the background names are checked only by
+/// `BgState::from_config`, which falls back to Page / Room. The app writes
+/// this file itself, and a value it saved must never brick the next start.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     pub url: String,
     pub width: u32,
@@ -65,6 +71,11 @@ pub struct Config {
     pub refined_edges: bool,
     /// The operator's page, restored when the full-frame background goes back to Page.
     pub last_page_url: String,
+    /// Keys this version doesn't know (a newer version's settings, or a
+    /// typo): ignored, listed as warnings by [`Config::sanitize`], and left
+    /// in the file.
+    #[serde(flatten)]
+    pub unknown: toml::Table,
 }
 
 impl Default for Config {
@@ -102,87 +113,105 @@ impl Default for Config {
             box_background_colour: "#0b63f0".into(),
             refined_edges: false,
             last_page_url: String::new(),
+            unknown: toml::Table::new(),
         }
     }
 }
 
+/// The settings file exists but can't be read or isn't valid TOML (the only
+/// settings problem that stops the engine: exit `EXIT_SETTINGS`).
+#[derive(Debug)]
+pub struct SettingsError(pub String);
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
+/// `v` limited to `lo..=hi`, with a warning when it had to change.
+fn clamp_setting(v: &mut u32, lo: u32, hi: u32, name: &str, warn: &mut Vec<String>) {
+    let c = (*v).clamp(lo, hi);
+    if c != *v {
+        warn.push(format!("{name} {v} is outside {lo}..={hi}; using {c}"));
+        *v = c;
+    }
+}
+
+/// `v` reset to `default` (with a warning) unless `ok`.
+fn default_unless(ok: bool, v: &mut String, default: &str, name: &str, warn: &mut Vec<String>) {
+    if !ok {
+        warn.push(format!("unknown {name} {v:?}; using {default:?}"));
+        *v = default.into();
+    }
+}
+
 impl Config {
-    /// Load from `path`, else `<config_dir>/page2cam/config.toml` if present, else defaults.
     /// Load from `path`, else `page2cam.toml` next to the executable, else
-    /// `<config_dir>/page2cam/config.toml`, else defaults.
+    /// `<config_dir>/page2cam/config.toml`, else defaults. A file that can't
+    /// be read or isn't valid TOML is a [`SettingsError`].
     pub fn load(path: Option<&Path>) -> anyhow::Result<Config> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let user_dir = directories::ProjectDirs::from("", "", "page2cam")
             .map(|d| d.config_dir().to_path_buf());
-        let cfg = match config_path(path, exe_dir.as_deref(), user_dir.as_deref()) {
+        match config_path(path, exe_dir.as_deref(), user_dir.as_deref()) {
             Some(p) => {
-                let text = std::fs::read_to_string(&p)
-                    .with_context(|| format!("reading {}", p.display()))?;
                 tracing::info!(config = %p.display(), "using settings file");
-                toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?
+                load_file(&p)
             }
-            None => Config::default(),
-        };
-        Ok(cfg)
+            None => Ok(Config::default()),
+        }
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.width.is_multiple_of(2) && self.height.is_multiple_of(2),
-            "width and height must be even (got {}x{})",
-            self.width,
-            self.height
+    /// Make every value usable, so the settings never stop Page2Cam: numbers
+    /// outside their range become the nearest allowed value (sizes rounded
+    /// down to even), unknown names become the default, unknown keys are
+    /// ignored. Returns one warning per change; the file is not touched.
+    /// `background`/`box_background` are checked by `BgState::from_config`
+    /// (one list of names, next to the types).
+    pub fn sanitize(&mut self) -> Vec<String> {
+        let mut w = Vec::new();
+        for k in self.unknown.keys() {
+            w.push(format!(
+                "unknown setting {k:?} ignored (from a newer version, or a typo)"
+            ));
+        }
+        clamp_setting(&mut self.width, 320, 3840, "width", &mut w);
+        clamp_setting(&mut self.height, 240, 2160, "height", &mut w);
+        if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
+            let (ew, eh) = (self.width & !1, self.height & !1);
+            w.push(format!(
+                "width and height must be even ({}x{}); using {ew}x{eh}",
+                self.width, self.height
+            ));
+            (self.width, self.height) = (ew, eh);
+        }
+        clamp_setting(&mut self.fps, 1, 60, "fps", &mut w);
+        clamp_setting(&mut self.pip_size, 5, 50, "pip_size", &mut w);
+        clamp_setting(&mut self.video_kbps, 500, 20_000, "video_kbps", &mut w);
+        let pip_ok = self.pip_layout().is_ok();
+        default_unless(pip_ok, &mut self.pip, "bottom-right", "pip", &mut w);
+        let style_ok = p2c_compositor::OverlayStyle::parse(&self.overlay_style).is_some();
+        default_unless(
+            style_ok,
+            &mut self.overlay_style,
+            "box",
+            "overlay_style",
+            &mut w,
         );
-        anyhow::ensure!(
-            (320..=3840).contains(&self.width),
-            "width must be 320..=3840 (got {})",
-            self.width
+        let engine_ok = p2c_segment::EngineChoice::parse(&self.cutout_engine).is_some();
+        default_unless(
+            engine_ok,
+            &mut self.cutout_engine,
+            "quality",
+            "cutout_engine",
+            &mut w,
         );
-        anyhow::ensure!(
-            (240..=2160).contains(&self.height),
-            "height must be 240..=2160 (got {})",
-            self.height
-        );
-        anyhow::ensure!(
-            (1..=60).contains(&self.fps),
-            "fps must be 1..=60 (got {})",
-            self.fps
-        );
-        anyhow::ensure!(
-            (5..=50).contains(&self.pip_size),
-            "pip size must be 5..=50 percent (got {})",
-            self.pip_size
-        );
-        self.pip_layout()?;
-        anyhow::ensure!(
-            p2c_compositor::OverlayStyle::parse(&self.overlay_style).is_some(),
-            "unknown overlay_style {:?} (use box, cutout-small or cutout-full)",
-            self.overlay_style
-        );
-        anyhow::ensure!(
-            ["quality", "fast"].contains(&self.cutout_engine.as_str()),
-            "unknown cutout_engine {:?} (use quality or fast)",
-            self.cutout_engine
-        );
-        anyhow::ensure!(
-            (500..=20_000).contains(&self.video_kbps),
-            "video_kbps must be 500..=20000 (got {})",
-            self.video_kbps
-        );
-        anyhow::ensure!(
-            ["page", "image", "colour", "youtube", "blurred-room"]
-                .contains(&self.background.as_str()),
-            "unknown background {:?} (use page, image, colour, youtube or blurred-room)",
-            self.background
-        );
-        anyhow::ensure!(
-            ["room", "blur", "image", "colour"].contains(&self.box_background.as_str()),
-            "unknown box_background {:?} (use room, blur, image or colour)",
-            self.box_background
-        );
-        Ok(())
+        w
     }
 
     /// The webcam crop from `webcam_crop`, made valid (see [`p2c_core::Crop::clamp`]).
@@ -218,6 +247,15 @@ impl Config {
         }
         Ok(l)
     }
+}
+
+/// Read and parse one settings file ([`SettingsError`] if that fails).
+pub fn load_file(p: &Path) -> anyhow::Result<Config> {
+    let text = std::fs::read_to_string(p)
+        .map_err(|e| SettingsError(format!("can't read {}: {e}", p.display())))?;
+    toml::from_str(&text).map_err(|e| {
+        SettingsError(format!("{} is not a valid settings file: {e}", p.display())).into()
+    })
 }
 
 /// Which settings file to use (see [`Config::load`]).
@@ -287,7 +325,13 @@ fn edit_settings(
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    std::fs::write(path, doc.to_string()).with_context(|| format!("writing {}", path.display()))
+    // Write a sibling, then rename over the file: a crash or kill mid-write
+    // leaves the old file whole, never a truncated one that can't be read.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".p2c-tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, doc.to_string()).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Where operator choices are saved: the settings file in use, else the
@@ -316,6 +360,7 @@ mod tests {
         assert!(text.contains("# my comment"), "{text}");
         let c: Config = toml::from_str(&text).unwrap();
         assert_eq!((c.overlay_style.as_str(), c.fps), ("cutout-full", 25));
+        assert!(c.unknown.is_empty());
     }
 
     #[test]
@@ -349,7 +394,7 @@ mod tests {
         assert!(text.contains("# my comment"), "{text}");
         assert!(text.contains("# inline"), "{text}");
         let c: Config = toml::from_str(&text).unwrap();
-        assert!(c.validate().is_ok());
+        assert!(c.clone().sanitize().is_empty());
         assert_eq!(c.fps, 25);
         assert_eq!(c.background, "youtube");
         assert_eq!(c.background_youtube, "dQw4w9WgXcQ");
@@ -361,10 +406,11 @@ mod tests {
         assert_eq!(c.box_background_image, "/data/backgrounds/box.png");
         assert!(c.refined_edges);
         assert_eq!(c.last_page_url, "https://example.com/a?b=1");
-        // Unknown background names are refused like other choices.
+        // Unknown background names load; `BgState::from_config` falls back
+        // (see background.rs `unknown_background_names_fall_back`).
         for (k, v) in [("background", "aquarium"), ("box_background", "fog")] {
-            let c: Config = toml::from_str(&format!("{k} = \"{v}\"")).unwrap();
-            assert!(c.validate().is_err(), "{k}");
+            let mut c: Config = toml::from_str(&format!("{k} = \"{v}\"")).unwrap();
+            assert!(c.sanitize().is_empty(), "{k}");
         }
     }
 
@@ -378,17 +424,83 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_overlay_style() {
-        let c = Config {
+    fn unknown_style_and_engine_become_defaults() {
+        let mut c = Config {
             overlay_style: "sparkles".into(),
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
-        let c = Config {
             cutout_engine: "turbo".into(),
+            pip: "middle".into(),
             ..Config::default()
         };
-        assert!(c.validate().is_err());
+        let w = c.sanitize();
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert_eq!(
+            (
+                c.overlay_style.as_str(),
+                c.cutout_engine.as_str(),
+                c.pip.as_str()
+            ),
+            ("box", "quality", "bottom-right")
+        );
+        assert!(c.pip_layout().is_ok());
+        // Every style and engine the app saves is kept.
+        for s in ["box", "cutout-small", "cutout-full"] {
+            for e in ["quality", "fast"] {
+                let mut c = Config {
+                    overlay_style: s.into(),
+                    cutout_engine: e.into(),
+                    ..Config::default()
+                };
+                assert!(c.sanitize().is_empty(), "{s} {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_keys_load_with_a_warning() {
+        // A file written by a newer version, or a typo.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "fps = 25\nfuture_thing = true\n[future_table]\nx = 1\n").unwrap();
+        let mut c = load_file(&p).unwrap();
+        assert_eq!(c.fps, 25);
+        let w = c.sanitize();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().any(|m| m.contains("future_thing")), "{w:?}");
+        // Saving a choice keeps them in the file.
+        save_choice(&p, "overlay_style", "cutout-full").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            text.contains("future_thing") && text.contains("[future_table]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unreadable_settings_are_a_settings_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "fps = \nbroken").unwrap();
+        let e = load_file(&p).unwrap_err();
+        assert!(e.downcast_ref::<SettingsError>().is_some(), "{e:#}");
+        assert!(format!("{e:#}").contains("config.toml"), "{e:#}");
+        let e = load_file(&dir.path().join("missing.toml")).unwrap_err();
+        assert!(e.downcast_ref::<SettingsError>().is_some(), "{e:#}");
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "fps = 25\n").unwrap();
+        save_choice(&p, "cutout_engine", "fast").unwrap();
+        save_choice(&p, "overlay_style", "box").unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.toml")]);
+        let c = load_file(&p).unwrap();
+        assert_eq!((c.fps, c.cutout_engine.as_str()), (25, "fast"));
     }
 
     #[test]
@@ -469,17 +581,25 @@ mod tests {
     fn gpu_defaults_to_auto() {
         let c = Config::default();
         assert_eq!(c.gpu, "auto");
-        assert!(c.validate().is_ok());
-        let c: Config = toml::from_str("gpu = \"NVIDIA RTX 2000 Ada\"").unwrap();
-        assert!(c.validate().is_ok());
+        assert!(c.clone().sanitize().is_empty());
+        let mut c: Config = toml::from_str("gpu = \"NVIDIA RTX 2000 Ada\"").unwrap();
+        assert!(c.sanitize().is_empty());
     }
 
     #[test]
-    fn defaults_are_1080p30() {
-        let c = Config::default();
+    fn defaults_are_1080p30_and_clean() {
+        let mut c = Config::default();
         assert_eq!((c.width, c.height, c.fps), (1920, 1080, 30));
         assert_eq!(c.url, "https://example.com");
-        assert!(c.validate().is_ok());
+        assert_eq!(c.rtmp_url, "rtmp://a.rtmp.youtube.com/live2");
+        // YouTube's minimum for 1080p30 H.264 is 5000 kbps.
+        assert_eq!(
+            (c.video_kbps, c.admin_port, c.open_admin),
+            (6000, 8765, true)
+        );
+        let before = c.clone();
+        assert!(c.sanitize().is_empty());
+        assert_eq!(c, before);
     }
 
     #[test]
@@ -489,50 +609,42 @@ mod tests {
     }
 
     #[test]
-    fn rejects_odd_dimensions() {
-        let c = Config {
+    fn numbers_out_of_range_become_the_nearest_allowed() {
+        let mut c = Config {
             width: 1281,
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
-        let c = Config {
             height: 721,
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_fps_zero() {
-        let c = Config {
             fps: 0,
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_pip_size_out_of_range() {
-        let c = Config {
             pip_size: 80,
+            video_kbps: 100,
             ..Config::default()
         };
-        assert!(c.validate().is_err());
-        let c = Config {
+        let w = c.sanitize();
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert_eq!(
+            (c.width, c.height, c.fps, c.pip_size, c.video_kbps),
+            (1280, 720, 1, 50, 500)
+        );
+        let mut c = Config {
+            width: 9999,
+            height: 1,
+            fps: 500,
             pip_size: 4,
+            video_kbps: 99_999,
             ..Config::default()
         };
-        assert!(c.validate().is_err());
+        assert_eq!(c.sanitize().len(), 5);
+        assert_eq!(
+            (c.width, c.height, c.fps, c.pip_size, c.video_kbps),
+            (3840, 240, 60, 5, 20_000)
+        );
     }
 
     #[test]
-    fn pip_defaults_bottom_right_25() {
-        let l = Config::default().pip_layout().unwrap();
-        assert_eq!(l, PipLayout::preset(Corner::BottomRight, 0.25));
-    }
-
-    #[test]
-    fn pip_off_is_hidden_and_bad_corner_rejected() {
+    fn pip_layouts() {
+        assert_eq!(
+            Config::default().pip_layout().unwrap(),
+            PipLayout::preset(Corner::BottomRight, 0.25)
+        );
         let c = Config {
             pip: "off".into(),
             ..Config::default()
@@ -547,27 +659,6 @@ mod tests {
             c.pip_layout().unwrap(),
             PipLayout::preset(Corner::TopLeft, 0.10)
         );
-        let c = Config {
-            pip: "middle".into(),
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn stream_defaults_target_youtube() {
-        let c = Config::default();
-        assert_eq!(c.rtmp_url, "rtmp://a.rtmp.youtube.com/live2");
-        assert_eq!(
-            (c.video_kbps, c.admin_port, c.open_admin),
-            // YouTube's minimum for 1080p30 H.264 is 5000 kbps.
-            (6000, 8765, true)
-        );
-        let c = Config {
-            video_kbps: 100,
-            ..Config::default()
-        };
-        assert!(c.validate().is_err());
     }
 
     #[test]

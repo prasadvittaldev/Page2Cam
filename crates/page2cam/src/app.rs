@@ -1017,22 +1017,8 @@ impl App {
             if to_cutout {
                 s.note = Some((NOTE_TO_CUTOUT.into(), std::time::Instant::now()));
             }
-            saves.push(("background", s.full.as_str().into()));
-            saves.push(("box_background", s.in_box.as_str().into()));
+            saves.extend(crate::background::choice_values(&s.full, &s.in_box));
             saves.push(("refined_edges", s.refined.into()));
-            match &s.full {
-                FullBg::Colour(col) => saves.push(("background_colour", col.as_str().into())),
-                FullBg::YouTube(id) => saves.push(("background_youtube", id.as_str().into())),
-                FullBg::Screen(id) => saves.push(("background_screen", id.as_str().into())),
-                FullBg::Window(m) => {
-                    saves.push(("background_window_exe", m.exe.as_str().into()));
-                    saves.push(("background_window_title", m.title.as_str().into()));
-                }
-                _ => {}
-            }
-            if let crate::background::BoxBg::Colour(col) = &s.in_box {
-                saves.push(("box_background_colour", col.as_str().into()));
-            }
             if s.last_page_url != old_last || s.page_url_unsaved {
                 saves.push(("last_page_url", s.last_page_url.as_str().into()));
                 s.page_url_unsaved = false;

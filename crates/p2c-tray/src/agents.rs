@@ -627,7 +627,10 @@ pub fn apply_skill(home: &Path, on: bool) -> Option<RegResult> {
     let same = ours
         && std::fs::read_to_string(&marker).is_ok_and(|m| m == stamp)
         && files.iter().all(|(p, text)| {
-            std::fs::read_to_string(dir.join(p)).is_ok_and(|t| t.replace("\r\n", "\n") == *text)
+            // Line endings ignored on both sides: a Windows checkout can
+            // embed CRLF texts, and the skill would be rewritten every start.
+            std::fs::read_to_string(dir.join(p))
+                .is_ok_and(|t| t.replace("\r\n", "\n") == text.replace("\r\n", "\n"))
         });
     if same {
         return row(Ok(()));
