@@ -1,6 +1,7 @@
 //! The tray's own small state file (`tray.toml`: `tray_seen`) and a
 //! read-only look at the engine's settings (`check_updates`). The tray never
-//! writes the engine's settings file.
+//! writes the engine's settings file; the one exception is Force restart,
+//! which renames a file the engine can't read (`set_aside_if_broken`).
 
 use std::path::{Path, PathBuf};
 
@@ -100,6 +101,35 @@ fn engine_settings(exe_dir: Option<&Path>, user_dir: Option<&Path>) -> Option<Pa
                 .map(|d| d.join("config.toml"))
                 .filter(|p| p.is_file())
         })
+}
+
+/// The engine's settings file as the tray starts it (see [`engine_settings`]).
+pub fn engine_settings_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    engine_settings(exe_dir.as_deref(), user_dir().as_deref())
+}
+
+/// If the settings file at `p` can't be read or isn't valid TOML (the one
+/// settings problem that stops the engine, exit 77), rename it to
+/// `<name>.broken-<unix seconds>` so the next start uses defaults, and return
+/// the new path. A readable file (or none) is left alone: `Ok(None)`.
+/// This is the only time the tray touches the engine's settings.
+pub fn set_aside_if_broken(p: &Path, unix_secs: u64) -> std::io::Result<Option<PathBuf>> {
+    if !p.is_file() {
+        return Ok(None);
+    }
+    let ok = std::fs::read_to_string(p)
+        .ok()
+        .is_some_and(|t| t.parse::<toml::Table>().is_ok());
+    if ok {
+        return Ok(None);
+    }
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    let to = p.with_file_name(format!("{name}.broken-{unix_secs}"));
+    std::fs::rename(p, &to)?;
+    Ok(Some(to))
 }
 
 /// Should the tray check for updates? (Missing or unreadable file: yes.)
@@ -227,5 +257,29 @@ mod tests {
             engine_settings(Some(exe.path()), Some(user.path())),
             Some(exe.path().join("page2cam.toml"))
         );
+    }
+
+    #[test]
+    fn only_a_broken_settings_file_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        // No file: nothing to do.
+        assert_eq!(set_aside_if_broken(&p, 7).unwrap(), None);
+        // Valid TOML (even with odd values): kept, the engine copes with it.
+        std::fs::write(&p, "background = \"no-such\"\nfps = 999\n").unwrap();
+        assert_eq!(set_aside_if_broken(&p, 7).unwrap(), None);
+        assert!(p.is_file());
+        // Not TOML: renamed, content kept in the copy.
+        std::fs::write(&p, "background = \"screen\n[[[").unwrap();
+        let to = set_aside_if_broken(&p, 7).unwrap().unwrap();
+        assert_eq!(to, dir.path().join("config.toml.broken-7"));
+        assert!(!p.exists());
+        assert_eq!(
+            std::fs::read_to_string(&to).unwrap(),
+            "background = \"screen\n[[["
+        );
+        // Not UTF-8: also unreadable.
+        std::fs::write(&p, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(set_aside_if_broken(&p, 8).unwrap().is_some());
     }
 }

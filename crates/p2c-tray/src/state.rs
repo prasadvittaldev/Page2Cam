@@ -112,6 +112,13 @@ pub enum Action {
     ResumeStandbyAfter(Duration),
     /// Balloon / log message.
     Notify(String),
+    /// Rename the engine's settings file if it can't be read or isn't valid
+    /// TOML (exit 77), so the next start uses defaults; a readable file is
+    /// kept. Part of Force restart, before the spawn.
+    SetAsideBrokenSettings,
+    /// The settings file stopped the engine: ask the user whether to Force
+    /// restart with default settings (Yes = Force restart).
+    AskResetSettings,
 }
 
 #[derive(Debug)]
@@ -224,6 +231,7 @@ impl Supervisor {
                     Action::SetWriter(Writer::Tray),
                     Action::KillEngineTree,
                     Action::StopLeftovers,
+                    Action::SetAsideBrokenSettings,
                     Action::ReRegisterCamera,
                     Action::ResumeStandbyAfter(STANDBY_GRACE),
                     spawn,
@@ -313,8 +321,8 @@ impl Supervisor {
             EXIT_PORT if was_starting => self.fail("admin port unavailable".into(), Vec::new()),
             // The same file is read again on a restart: retrying won't help.
             EXIT_SETTINGS => self.fail(
-                "Page2Cam can't read its settings file (config.toml): see page2cam.log".into(),
-                Vec::new(),
+                "Page2Cam can't read its settings file (config.toml): Force restart starts with default settings (a copy is kept)".into(),
+                vec![Action::AskResetSettings],
             ),
             EXIT_CONFIG if was_starting => self.fail(
                 "engine misconfigured (admin token missing or invalid) - please report this".into(),
@@ -671,7 +679,15 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(!a.iter().any(|x| matches!(x, Action::SpawnEngine { .. })));
+        assert!(a.contains(&Action::AskResetSettings));
         assert_eq!(EXIT_SETTINGS, 77);
+        // Yes = Force restart: the broken file is set aside before the spawn.
+        let a = sup.on_event(Event::ForceRestartClicked, now + s(2));
+        let aside = a.iter().position(|x| *x == Action::SetAsideBrokenSettings);
+        let spawn = a
+            .iter()
+            .position(|x| matches!(x, Action::SpawnEngine { .. }));
+        assert!(aside.unwrap() < spawn.unwrap(), "{a:?}");
     }
 
     #[test]
@@ -741,6 +757,7 @@ mod tests {
                     x,
                     Action::KillEngineTree
                         | Action::StopLeftovers
+                        | Action::SetAsideBrokenSettings
                         | Action::ReRegisterCamera
                         | Action::SpawnEngine { .. }
                 )
@@ -752,6 +769,7 @@ mod tests {
             vec![
                 Action::KillEngineTree,
                 Action::StopLeftovers,
+                Action::SetAsideBrokenSettings,
                 Action::ReRegisterCamera,
                 Action::SpawnEngine {
                     new_port: false,

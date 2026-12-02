@@ -533,6 +533,40 @@ impl Controller {
                 let warning = matches!(self.sup.state(), TrayState::Error(_));
                 self.ui.balloon(text, warning);
             }
+            Action::SetAsideBrokenSettings => {
+                let Some(p) = crate::settings::engine_settings_path() else {
+                    return;
+                };
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                match crate::settings::set_aside_if_broken(&p, secs) {
+                    Ok(Some(to)) => {
+                        tracing::warn!(
+                            "settings file {} could not be read: moved to {}, starting with defaults",
+                            p.display(),
+                            to.display()
+                        );
+                        let name = to.file_name().unwrap_or_default().to_string_lossy();
+                        self.ui.balloon(
+                            format!("Starting with default settings. The old settings file was kept as {name}"),
+                            true,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("setting aside {}: {e}", p.display()),
+                }
+            }
+            Action::AskResetSettings => {
+                let tx = self.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("p2c-tray-ask".into())
+                    .spawn(move || {
+                        if ask_reset_settings() {
+                            let _ = tx.send(Cmd::Menu(MenuId::ForceRestart));
+                        }
+                    });
+            }
         }
     }
 
@@ -928,4 +962,28 @@ fn claude_cli(args: &[&str]) -> Option<Result<(), String>> {
         .flat_map(|d| ["claude.exe", "claude.cmd"].map(|n| d.join(n)))
         .find(|p| p.is_file())?;
     Some(crate::agents::run_cli(&exe, args, Duration::from_secs(30)))
+}
+
+/// "Page2Cam can't read its settings file" Yes/No box (blocks its thread).
+/// Yes = Force restart with default settings.
+fn ask_reset_settings() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+    let text = HSTRING::from(
+        "Page2Cam can't start because its settings file (config.toml) can't be read.\n\n\
+         Force restart now with default settings?\n\
+         The old file is kept next to it as config.toml.broken-<number>.",
+    );
+    let title = HSTRING::from("Page2Cam");
+    // SAFETY: both strings outlive the call; no owner window.
+    let r = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    r == IDYES
 }
